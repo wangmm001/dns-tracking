@@ -31,9 +31,14 @@ import argparse, gzip, io, json, os, sys, time
 from pathlib import Path
 
 from fastavro import schemaless_reader, parse_schema
-from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
+from confluent_kafka import KafkaError, TopicPartition
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+if __package__:
+    from .kafka_offsets import open_shard
+else:
+    from kafka_offsets import open_shard
 
 
 SCHEMA_PATH = Path(os.environ.get('SCHEMA_PATH',
@@ -189,45 +194,6 @@ def flush_dedup(dedup, out_path):
     return len(dedup)
 
 
-def compute_shard_range(consumer, topic, start_ms, end_ms, shard_idx, shard_count):
-    """Return (shard_start_offset, shard_end_offset) for this shard's slice
-    of the [start_ms, end_ms] time window."""
-    tp_start = TopicPartition(topic, 0, start_ms)
-    tp_end   = TopicPartition(topic, 0, end_ms)
-    starts = consumer.offsets_for_times([tp_start], timeout=30.0)
-    ends   = consumer.offsets_for_times([tp_end],   timeout=30.0)
-    if not starts or starts[0].offset < 0:
-        raise RuntimeError(f"could not resolve start offset for ts={start_ms}")
-    if not ends or ends[0].offset < 0:
-        # end_ms is in the future or beyond retention; use high-water-mark
-        low, high = consumer.get_watermark_offsets(TopicPartition(topic, 0), timeout=10.0)
-        end_off = high
-    else:
-        end_off = ends[0].offset
-    start_off = starts[0].offset
-
-    if end_off == start_off:
-        # Past retention (or a window entirely in the future): the broker has
-        # nothing for this time range. Without this guard the consumer happily
-        # reads 0 messages, writes a 2 KB schema-only parquet, exits 0, and the
-        # workflow uploads it — which is worse than the gap it "fills":
-        # retry-missing-shards counts Release assets, so a 0-row shard makes the
-        # snap look complete and hides the hole from the only thing that watches
-        # for it. Fail loudly instead and let the shard stay visibly missing.
-        raise RuntimeError(
-            f"{topic} shard {shard_idx}/{shard_count}: window "
-            f"[{start_ms}..{end_ms}] resolved to an empty offset range at "
-            f"{start_off} — broker retains no messages for it. Refusing to emit "
-            f"a 0-row parquet."
-        )
-
-    total = end_off - start_off
-    chunk = total // shard_count
-    shard_start = start_off + shard_idx * chunk
-    shard_end = end_off if shard_idx == shard_count - 1 else start_off + (shard_idx + 1) * chunk
-    return start_off, end_off, shard_start, shard_end
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--topic', required=True)
@@ -256,6 +222,7 @@ def main():
 
     conf = {
         'bootstrap.servers': BROKER,
+        'broker.address.family': os.environ.get('KAFKA_BROKER_ADDRESS_FAMILY', 'any'),
         # Unique group per shard so each shard gets its own broker-side fetch quota.
         # We use assign()+seek() so we DON'T commit offsets; group_id here is just a label.
         'group.id': args.group,
@@ -273,12 +240,9 @@ def main():
         'session.timeout.ms': 60000,
         'max.poll.interval.ms': 600000,
     }
-    consumer = Consumer(conf)
-
-    # Resolve offset window and shard slice
-    total_start, total_end, shard_start, shard_end = compute_shard_range(
-        consumer, args.topic, args.start_ms, args.end_ms,
-        args.shard_index, args.shard_count)
+    consumer, (total_start, total_end, shard_start, shard_end) = open_shard(
+        conf, args.topic, args.start_ms, args.end_ms, args.shard_index, args.shard_count,
+    )
     tp = TopicPartition(args.topic, 0, shard_start)
     consumer.assign([tp])
     consumer.seek(tp)
