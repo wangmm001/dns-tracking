@@ -29,9 +29,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 if __package__:
-    from .kafka_offsets import open_shard
+    from .kafka_offsets import open_planned_shard, open_shard
 else:
-    from kafka_offsets import open_shard
+    from kafka_offsets import open_planned_shard, open_shard
 
 
 BROKER = os.environ.get('KAFKA_BROKER', 'kafka.zonestream.openintel.nl:9092')
@@ -75,6 +75,9 @@ def main():
                          'we use assign()+seek(), not subscribe()+commit()).')
     ap.add_argument('--start-ms', type=int, required=True)
     ap.add_argument('--end-ms', type=int, required=True)
+    ap.add_argument('--partition', type=int, default=0)
+    ap.add_argument('--start-offset', type=int, default=None)
+    ap.add_argument('--end-offset', type=int, default=None)
     ap.add_argument('--shard-index', type=int, default=0)
     ap.add_argument('--shard-count', type=int, default=1)
     ap.add_argument('--run-seconds', type=int, default=18000)
@@ -85,6 +88,12 @@ def main():
                     help='Flush a row group to Parquet every N records (bounded memory).')
     args = ap.parse_args()
 
+    planned = args.start_offset is not None or args.end_offset is not None
+    if args.partition < 0:
+        ap.error('--partition must be non-negative')
+    if planned and (args.start_offset is None or args.end_offset is None
+                    or not 0 <= args.start_offset <= args.end_offset):
+        ap.error('specify a valid half-open range with --start-offset and --end-offset')
     if not (0 <= args.shard_index < args.shard_count):
         ap.error(f"--shard-index ({args.shard_index}) must be in [0, {args.shard_count})")
 
@@ -99,6 +108,9 @@ def main():
         'broker.address.family': os.environ.get('KAFKA_BROKER_ADDRESS_FAMILY', 'any'),
         'group.id': args.group,
         'enable.auto.commit': False,
+        'enable.auto.offset.store': False,
+        'auto.offset.reset': 'error',
+        'allow.auto.create.topics': False,
         'fetch.min.bytes': 1024*1024,
         'fetch.wait.max.ms': 500,
         'fetch.message.max.bytes': 16*1024*1024,
@@ -109,14 +121,20 @@ def main():
         'session.timeout.ms': 60000,
         'max.poll.interval.ms': 600000,
     }
-    consumer, (total_start, total_end, shard_start, shard_end) = open_shard(
-        conf, args.topic, args.start_ms, args.end_ms, args.shard_index, args.shard_count,
-    )
-    tp = TopicPartition(args.topic, 0, shard_start)
+    if planned:
+        consumer, bounds = open_planned_shard(
+            conf, args.topic, args.partition, args.start_offset, args.end_offset,
+        )
+    else:
+        consumer, bounds = open_shard(
+            conf, args.topic, args.start_ms, args.end_ms, args.shard_index,
+            args.shard_count, args.partition,
+        )
+    total_start, total_end, shard_start, shard_end = bounds
+    tp = TopicPartition(args.topic, args.partition, shard_start)
     consumer.assign([tp])
-    consumer.seek(tp)
     print(f"[{args.topic} shard {args.shard_index}/{args.shard_count}] "
-          f"window [{args.start_ms}..{args.end_ms}] → offsets [{total_start}..{total_end}], "
+          f"partition {args.partition}, window [{args.start_ms}..{args.end_ms}] → offsets [{total_start}..{total_end}], "
           f"this shard = [{shard_start}..{shard_end}) "
           f"({shard_end - shard_start:,} msgs)", flush=True)
 
@@ -132,7 +150,8 @@ def main():
     last_log_t = start_t
     last_log_msgs = 0
     last_log_bytes = 0
-    done_reason = 'unknown'
+    done_reason = 'shard-end-reached'
+    next_offset = shard_start
 
     writer = pq.ParquetWriter(args.out_obs, schema,
                               compression='zstd', compression_level=3,
@@ -148,7 +167,7 @@ def main():
         n_buffered = 0
 
     try:
-        while True:
+        while next_offset < shard_end:
             now = time.time()
             if now - start_t >= args.run_seconds:
                 done_reason = 'budget-expired'; break
@@ -166,8 +185,9 @@ def main():
                 print(f"poll error: {msg.error()}", flush=True)
                 continue
 
-            if msg.offset() >= shard_end:
-                done_reason = 'shard-end-reached'; break
+            if msg.offset() != next_offset:
+                raise RuntimeError(f"{args.topic}[{args.partition}]: expected offset {next_offset}, got {msg.offset()}")
+            next_offset += 1
 
             last_msg_t = time.time()
             payload = msg.value()
@@ -236,9 +256,16 @@ def main():
         'shard_msgs_covered': n_msgs,
         'shard_coverage_pct': round(100 * n_msgs / max(shard_end - shard_start, 1), 2),
         'unknown_fields_seen': sorted(unknown_fields_seen),
+        'partition': args.partition,
+        'next_offset': next_offset,
         'done_reason': done_reason,
     }
     print(json.dumps(stats, indent=2))
+    if planned and (next_offset != shard_end or n_errors):
+        raise RuntimeError(
+            f"{args.topic}[{args.partition}]: incomplete shard {args.shard_index}: "
+            f"next offset {next_offset}, expected {shard_end}, {n_errors} decoding errors"
+        )
 
 
 if __name__ == '__main__':
