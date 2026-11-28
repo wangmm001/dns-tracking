@@ -146,79 +146,28 @@ CT log entry → 域名清单映射。一行 = 一条 CT log entry。
 
 ## 工作原理
 
-`consume.yml` 每天 **00:30 和 12:30 UTC** 双跑（也支持手动 dispatch）。
-每次跑消费一个 12 小时窗口，结束时间对齐到最近一个 12h UTC 边界，所以
-覆盖始终在 broker ~24h 保留期之内。Matrix 策略，每个 topic 的 shard 数
-做过调整，让所有 topic 的总墙钟接近：
+`consume.yml` 在 00:30 和 12:30 UTC 定时运行，也支持手动触发。每次采集
+截至 00:00 或 12:00 UTC 的 12 小时窗口。任务发现四个配置主题的全部 Kafka
+分区，并把确切的偏移量范围保存为 `capture-plan.json`。
 
-| topic | format | shards | 每 shard 输出 |
+| 主题 | 格式 | 每个 Kafka 分区的分片数 | 当前分区数 |
 |---|---|---:|---:|
-| `newly_issued_certificates_measurements` | `avro_dns` | 3 | ~200 MB |
-| `newly_registered_fqdn_measurements` | `avro_dns` | 4 | ~30 MB |
-| `newly_registered_domains_measurements` | `avro_dns` | 11 | ~80 MB |
-| `certstream_domains` | `json` | 2 | ~1-2 MB |
+| `newly_issued_certificates_measurements` | Avro DNS | 3 | 1 |
+| `newly_registered_fqdn_measurements` | Avro DNS | 4 | 4 |
+| `newly_registered_domains_measurements` | Avro DNS | 11 | 4 |
+| `certstream_domains` | JSON | 2 | 1 |
 
-共 **20 个并行 job**（GH Free 公开仓库并发上限）。Topic 配置在
-[`.github/shards.json`](.github/shards.json)，`consume.yml` 的 `plan` job
-和 `retry.yml` 都读它。
+当前共 65 个分片，最多同时运行 20 个任务。Kafka 分区 0 沿用原文件名，
+其他分区在同一套 `<topic>.shard-<N>.parquet` 编号后扩展。原有 SQL
+可继续使用相同的 Parquet 字段和观测聚合规则。
 
-`format` 字段选哪个 consumer 脚本；两者都输出 Parquet：
+各任务读取固定的半开偏移量区间。遇到跳号、解码错误或提前退出时，任务在
+上传前报错。采集工作流确认所有分片后写入 `capture-complete.json`，
+再将确切快照标签传给 `parking-daily`。日报生成并更新累计状态后，用相同
+标签触发 `parking-archive`。
 
-- **`avro_dns`** → `scripts/consume_group.py` 解 Avro `MeasurementResult`
-  记录，按上面那张 16 列 schema 聚合观测。
-- **`json`** → `scripts/consume_json.py` 把 JSON 负载按 `TOPIC_SCHEMAS`
-  里登记的 per-topic schema 解析。
-
-每个 shard 拿 topic offset 区间的 `1/N`，用 `assign()+seek()`（不是
-`subscribe()+commit()`）—— group id 一个 shard 一个，**只是当 broker 端
-fetch 配额的标签**。**Broker 配额是 per-connection 而非按 consumer group
-全局共享**，所以多 shard 就是线性提速（实测可拉到单 consumer 的 ~10×）。
-
-`--clobber` 上传，partial-day 重跑不会重复。
-
-### 每天的完整时序
-
-四个 workflow 排成一条互不冲突的链：
-
-```
-00:30 UTC  consume.yml   →  snap-DAY-00（窗口：前一天 12:00 → 今天 00:00）
-04:30 UTC  retry.yml     →  扫 snap-DAY-00，缺哪个 shard 单独重发
-06:00 UTC  cleanup.yml   →  删 30 天前的 snap-* release + tag
-12:30 UTC  consume.yml   →  snap-DAY-12（窗口：今天 00:00 → 今天 12:00）
-16:30 UTC  retry.yml     →  扫 snap-DAY-12
-```
-
-cleanup 卡在两次 consume 中间执行，所以永远不会和正在写的 release 撞车。
-`consume.yml` 还配了 `concurrency: { group: consume, cancel-in-progress: false }`，
-保证排队的手动 dispatch 不会和正在跑的 cron 互相覆盖。
-
-### Shard offset 切片
-
-每个 shard 跑这套流程（见 `consume_group.compute_shard_range`）：
-
-1. 用 `offsets_for_times([start_ms, end_ms])` 把时间窗翻译成 broker offset
-   区间 `[start_off, end_off]`。end_ms 超出 retention 时回落到 high-watermark。
-2. `chunk = (end_off - start_off) // shard_count`；shard `i` 拿
-   `[start_off + i*chunk, start_off + (i+1)*chunk)`；最后一片把余数吃掉。
-3. `assign() + seek()` 到 shard 起点，poll 到 `msg.offset() >= shard_end`
-   退出。**不 commit offset** —— group id 一个 shard 一个，仅作为 broker
-   端 fetch 配额的标签。
-
-broker 限流是 **per-connection**，不是按 cluster 级 consumer group 全局
-共享。所以 shard 数线性加带宽 —— 单 consumer ~1100 msg/s 的服务端上限
-被 11 个 shard 拉到 ~10×。这就是为什么 `newly_registered_domains_measurements`
-（221M 消息/天）能在一个 5h GH job 里跑完。
-
-其它退出条件（任一触发即结束并落盘）：
-
-- `--run-seconds`（默认 18000s，留在 `runs-on: ubuntu-latest` 6h 上限内）
-- `--max-msgs`（默认 0 = 不限）
-- `--idle-exit-seconds`（默认 30s，无消息提前退）
-
-落盘走 `try / finally` —— 任何退出（包括异常）都会把内存里的 dedup dict
-一次性写成合法 Parquet（带 footer）。Parquet 的 footer 是 all-or-nothing 的，
-要么完整要么文件不存在，下游 glob 不会读到半截文件。失败的 shard 留给
-`retry.yml` 下一轮自动补。
+下载脚本等待新快照的完成标记。旧快照沿用原布局。月度审计会列出缺失窗口，
+并标记使用旧布局的输入。
 
 ### 为什么用 Parquet（替代 gzipped JSONL）
 
@@ -237,13 +186,9 @@ topic JOIN 一行 SQL 搞定**。
 
 ### 自动补漏
 
-`retry.yml` 每天 **04:30 和 16:30 UTC** 跑 —— 跟在 consume 4 小时之后。
-自动识别最近一个 12h 边界（跟 `consume.yml` 一样的逻辑），扫描对应
-`snap-YYYY-MM-DD-HH` Release 期望有的 asset，缺哪个就 dispatch
-`consume.yml`，`targets` input 列出缺失的
-`(topic, shard, shard_count, format)`，再加上 `day` 和 `hour` 输入锁定
-窗口（防止排队的 retry 跨越边界时打错窗口）。手动 dispatch 支持
-`dry_run`，只打印缺失列表不发起补跑。
+`retry.yml` 每两小时检查最近一个到期的窗口，复用原偏移量清单，
+从第一个未完成环节恢复。手动触发可以指定 UTC 日期和小时，
+`dry_run=true` 会显示待恢复环节。Kafka 可以补回仍在保留期内的数据。
 
 ### 滚动清理
 
@@ -490,8 +435,8 @@ duckdb -c "SELECT k, COUNT(*) FROM '/tmp/local.parquet' GROUP BY k"
 
 ## 修改 / 扩展
 
-- **调整 shard 数** —— 改 `.github/shards.json`。总数 ≤ 20（GH Free 并发
-  上限），并且每个 shard 工作量得能在单 job 6h 内跑完。
+- 修改 `.github/shards.json` 可以调整每个 Kafka 分区的分片数。工作流最多同时
+  运行 20 个任务。GitHub 托管的单个任务须在 6 小时内完成。
 - **新增一个 Avro DNS topic** —— 在 `.github/shards.json` 里加，
   `format: avro_dns`。该 topic 在上游 schema registry 的 Avro schema
   必须是 id=1（其他 id 需要改 schema 缓存逻辑）。

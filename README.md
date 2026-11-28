@@ -152,91 +152,33 @@ CT entries, look up by `domain` against certstream_domains.
 
 ## How it works
 
-`consume.yml` runs twice daily at **00:30 and 12:30 UTC** (and on manual
-dispatch). Each run consumes a 12-hour window ending at the nearest
-preceding 12h UTC boundary, so coverage stays well within the broker's
-~24h retention. Matrix strategy with per-topic shard counts sized so all
-topics finish in roughly the same wall-clock budget:
+`consume.yml` runs at 00:30 and 12:30 UTC and on manual dispatch. Each
+run captures the 12-hour Kafka window ending at 00:00 or 12:00 UTC. It
+discovers every partition of the four configured topics and saves the
+exact offset ranges in `capture-plan.json`.
 
-| topic | format | shards | per-shard output |
+| Topic | Format | Shards per Kafka partition | Current partitions |
 |---|---|---:|---:|
-| `newly_issued_certificates_measurements` | `avro_dns` | 3 | ~200 MB |
-| `newly_registered_fqdn_measurements` | `avro_dns` | 4 | ~30 MB |
-| `newly_registered_domains_measurements` | `avro_dns` | 11 | ~80 MB |
-| `certstream_domains` | `json` | 2 | ~1-2 MB |
+| `newly_issued_certificates_measurements` | Avro DNS | 3 | 1 |
+| `newly_registered_fqdn_measurements` | Avro DNS | 4 | 4 |
+| `newly_registered_domains_measurements` | Avro DNS | 11 | 4 |
+| `certstream_domains` | JSON | 2 | 1 |
 
-Total **20 parallel jobs** (GH Free public-repo concurrent-job ceiling).
-Topic config lives in [`.github/shards.json`](.github/shards.json), shared
-between `consume.yml` (the `plan` job emits the matrix) and `retry.yml`.
+The current topology uses 65 shards with up to 20 concurrent jobs.
+Partition 0 keeps its original filenames. Other partitions extend the
+same `<topic>.shard-<N>.parquet` numbering. The Parquet columns and
+observation aggregation remain compatible with existing queries.
 
-`format` selects the per-shard consumer; both produce Parquet output:
+Every worker reads a fixed half-open offset interval. A missing offset,
+decode error, or early exit fails the job before upload. The finalizer
+checks all planned assets and writes `capture-complete.json` before
+dispatching `parking-daily` with the exact snapshot tag. Once the daily
+report has applied the cumulative seen state, it dispatches
+`parking-archive` with that same tag.
 
-- **`avro_dns`** → `scripts/consume_group.py` decodes the Avro
-  `MeasurementResult` records and aggregates them into the 16-column
-  observation schema (above).
-- **`json`** → `scripts/consume_json.py` parses each JSON payload into a
-  per-topic schema registered in `TOPIC_SCHEMAS`.
-
-Each shard takes `1/N` of the topic's offset range over the deterministic
-12-hour window. Scripts use `assign()+seek()` (not `subscribe()+commit()`)
-— the group id (one per shard) is only a label that gives each shard an
-independent broker-side fetch quota. **Quota is per-connection**, not per
-consumer-group across the cluster, so more shards = linearly more bandwidth
-(up to ~10× the single-consumer rate). See `docs/empirical-throughput.md`
-(if present) for the throughput experiment.
-
-Re-runs overwrite assets via `--clobber`, so partial-day re-dispatches
-don't double-count.
-
-### Daily timeline
-
-The four workflows interlock into a conflict-free chain:
-
-```
-00:30 UTC  consume.yml   →  snap-DAY-00 (window: prev-day 12:00 → today 00:00)
-04:30 UTC  retry.yml     →  scan snap-DAY-00; re-dispatch missing shards
-06:00 UTC  cleanup.yml   →  delete snap-* releases + tags older than 30 days
-12:30 UTC  consume.yml   →  snap-DAY-12 (window: today 00:00 → today 12:00)
-16:30 UTC  retry.yml     →  scan snap-DAY-12
-```
-
-cleanup runs between the two consume slots, so it never collides with a
-release that's mid-write. `consume.yml` also sets
-`concurrency: { group: consume, cancel-in-progress: false }` so a manual
-dispatch can't race a running cron.
-
-### Shard offset slicing
-
-Each shard runs this loop (see `consume_group.compute_shard_range`):
-
-1. `offsets_for_times([start_ms, end_ms])` translates the time window into
-   broker offsets `[start_off, end_off]`. If `end_ms` is past retention we
-   fall back to the partition's high-watermark.
-2. `chunk = (end_off - start_off) // shard_count`; shard `i` takes
-   `[start_off + i*chunk, start_off + (i+1)*chunk)`; the last shard absorbs
-   the remainder.
-3. `assign() + seek()` to the shard's start, poll until
-   `msg.offset() >= shard_end`. **No offset commits** — the group id (one
-   per shard) is just a label for broker-side fetch-quota accounting.
-
-Broker quota is **per-connection**, not shared across a cluster-level
-consumer group, so more shards = linearly more bandwidth — the single-
-consumer ~1100 msg/s server-side cap becomes ~10× when split across 11
-shards. That's how `newly_registered_domains_measurements` (221M msgs/day)
-fits inside a 5h GH job.
-
-Other exit conditions (any triggers a clean flush):
-
-- `--run-seconds` (default 18000s, inside the `runs-on: ubuntu-latest` 6h
-  ceiling)
-- `--max-msgs` (default 0 = unlimited)
-- `--idle-exit-seconds` (default 30s with no messages)
-
-The flush is wrapped in `try / finally`, so any exit path (including
-exceptions) writes the in-memory dedup dict as a complete Parquet file
-with a valid footer. Parquet's footer is all-or-nothing, so downstream
-globs never see a half-written file. Shards that fail mid-window get
-picked up by `retry.yml` on the next tick.
+The downloader waits for the completion marker on planned snapshots.
+Earlier Releases retain their original layout. The monthly parking audit
+lists missing windows and identifies inputs from the earlier layout.
 
 ### Why Parquet (and not gzipped JSONL)
 
@@ -256,15 +198,10 @@ consistency makes cross-topic JOIN trivial (see "Querying" below).
 
 ### Auto-retry
 
-`retry.yml` runs twice daily at **04:30 and 16:30 UTC** — 4 hours after
-each main consume fire. It auto-detects the most recent 12h boundary
-(same logic as `consume.yml`), scans the matching `snap-YYYY-MM-DD-HH`
-Release for expected assets, and if any are missing, re-dispatches
-`consume.yml` with a `targets` input listing just the missing
-`(topic, shard, shard_count, format)` entries plus `day` and `hour` inputs
-pinning the window (so a queued retry crossing a boundary still targets
-the intended one). Manual dispatch supports a `dry_run` mode that only
-logs the missing list.
+`retry.yml` checks the latest due window every two hours. It resumes the
+first unfinished stage and reuses the recorded offset ranges. Manual
+dispatch accepts a UTC day and hour, and `dry_run=true` prints the
+intended stage. Kafka can supply offsets still within its retention period.
 
 ### Rolling cleanup
 
@@ -523,9 +460,9 @@ duckdb -c "SELECT k, COUNT(*) FROM '/tmp/local.parquet' GROUP BY k"
 
 ## Adapting / extending
 
-- **Adjust shard counts** — edit `.github/shards.json`. Total ≤ 20
-  (GH Free concurrent-job limit) and stay within `runs-on: ubuntu-latest`
-  6-hour-per-job ceiling.
+- **Adjust shard counts** by editing `.github/shards.json`. Counts apply
+  per Kafka partition. The workflow runs at most 20 jobs concurrently.
+  Each GitHub-hosted job must finish within six hours.
 - **Add a new Avro DNS topic** — add to `.github/shards.json` with
   `format: avro_dns`. Avro schema must be id=1 in the upstream registry
   (other ids would need a schema-cache change).
