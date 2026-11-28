@@ -12,7 +12,8 @@ name: retry-missing-shards
 
 on:
   schedule:
-    - cron: '30 4,16 * * *'
+    - cron: '30 4 * * *'
+    - cron: '30 16 * * *'
   workflow_dispatch:
     inputs:
       day:
@@ -42,26 +43,24 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Set window
+        id: window
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          DAY_INPUT: ${{ github.event.inputs.day }}
+          HOUR_INPUT: ${{ github.event.inputs.hour }}
+        run: python3 scripts/snapshot_window.py >> "$GITHUB_OUTPUT"
+
       - name: Compute missing shards and dispatch
         env:
           GH_TOKEN: ${{ github.token }}
-          DAY_INPUT: ${{ github.event.inputs.day }}
-          HOUR_INPUT: ${{ github.event.inputs.hour }}
+          DAY: ${{ steps.window.outputs.day }}
+          HOUR: ${{ steps.window.outputs.hour }}
+          TAG: ${{ steps.window.outputs.tag }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           set -euo pipefail
 
-          DAY="${DAY_INPUT:-$(date -u +%F)}"
-          if [ -n "$HOUR_INPUT" ]; then
-            HOUR="$HOUR_INPUT"
-          else
-            NOW_H=$(date -u +%H)
-            if [ "$((10#$NOW_H))" -lt 12 ]; then HOUR=00; else HOUR=12; fi
-          fi
-          if [ "$HOUR" != "00" ] && [ "$HOUR" != "12" ]; then
-            echo "hour must be 00 or 12, got $HOUR"; exit 1
-          fi
-          TAG="snap-${DAY}-${HOUR}"
           echo "Checking $TAG in $GITHUB_REPOSITORY"
 
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

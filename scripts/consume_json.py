@@ -24,9 +24,14 @@ from __future__ import annotations
 
 import argparse, json, os, sys, time
 
-from confluent_kafka import Consumer, KafkaError, TopicPartition
+from confluent_kafka import KafkaError, TopicPartition
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+if __package__:
+    from .kafka_offsets import open_shard
+else:
+    from kafka_offsets import open_shard
 
 
 BROKER = os.environ.get('KAFKA_BROKER', 'kafka.zonestream.openintel.nl:9092')
@@ -48,29 +53,6 @@ TOPIC_SCHEMAS = {
         ('sld_list',             pa.list_(pa.string())),
     ]),
 }
-
-
-def compute_shard_range(consumer, topic, start_ms, end_ms, shard_idx, shard_count):
-    """Return (total_start, total_end, shard_start, shard_end) — same semantics
-    as consume_group.compute_shard_range."""
-    tp_start = TopicPartition(topic, 0, start_ms)
-    tp_end   = TopicPartition(topic, 0, end_ms)
-    starts = consumer.offsets_for_times([tp_start], timeout=30.0)
-    ends   = consumer.offsets_for_times([tp_end],   timeout=30.0)
-    if not starts or starts[0].offset < 0:
-        raise RuntimeError(f"could not resolve start offset for ts={start_ms}")
-    if not ends or ends[0].offset < 0:
-        low, high = consumer.get_watermark_offsets(TopicPartition(topic, 0), timeout=10.0)
-        end_off = high
-    else:
-        end_off = ends[0].offset
-    start_off = starts[0].offset
-
-    total = end_off - start_off
-    chunk = total // shard_count
-    shard_start = start_off + shard_idx * chunk
-    shard_end = end_off if shard_idx == shard_count - 1 else start_off + (shard_idx + 1) * chunk
-    return start_off, end_off, shard_start, shard_end
 
 
 def _coerce(value, pa_type):
@@ -114,6 +96,7 @@ def main():
 
     conf = {
         'bootstrap.servers': BROKER,
+        'broker.address.family': os.environ.get('KAFKA_BROKER_ADDRESS_FAMILY', 'any'),
         'group.id': args.group,
         'enable.auto.commit': False,
         'fetch.min.bytes': 1024*1024,
@@ -126,11 +109,9 @@ def main():
         'session.timeout.ms': 60000,
         'max.poll.interval.ms': 600000,
     }
-    consumer = Consumer(conf)
-
-    total_start, total_end, shard_start, shard_end = compute_shard_range(
-        consumer, args.topic, args.start_ms, args.end_ms,
-        args.shard_index, args.shard_count)
+    consumer, (total_start, total_end, shard_start, shard_end) = open_shard(
+        conf, args.topic, args.start_ms, args.end_ms, args.shard_index, args.shard_count,
+    )
     tp = TopicPartition(args.topic, 0, shard_start)
     consumer.assign([tp])
     consumer.seek(tp)
