@@ -1,25 +1,7 @@
 name: consume
 
-# Consume OpenINTEL Zonestream topics in parallel shards (each shard =
-# independent broker fetch quota → linear speed-up). Publishes per-day
-# Release assets — extracted DNS observations (Avro topics) or raw JSONL
-# (JSON topics).
-#
-# Matrix: per-topic config in .github/shards.json (shared with retry.yml).
-# Each entry has `shards` (count) and `format` (`avro_dns` → script
-# consume_group.py with DNS extraction, `json` → consume_json.py raw dump).
-# Sized so each topic's slowest shard finishes within a similar wall-clock
-# budget and total parallel job count stays ≤ 20 (GH Free public-repo
-# concurrent-job ceiling).
-#
-# The `plan` job emits the matrix; when invoked with a non-empty `targets`
-# input (e.g. by retry.yml) it runs only that subset, enabling per-shard
-# re-runs without re-doing finished work.
-#
-# Schedule: twice daily at 00:30 and 12:30 UTC. Each run consumes a 12h
-# window ending at the scheduled UTC boundary, even if the runner starts late.
-# Tag format: snap-YYYY-MM-DD-HH where HH ∈ {00, 12} marks the window end.
-
+# Each half-day Release has a fixed Kafka plan. Every broker partition gets
+# independently verified offset shards while its Parquet format stays familiar.
 on:
   schedule:
     - cron: '30 0 * * *'
@@ -27,161 +9,156 @@ on:
   workflow_dispatch:
     inputs:
       run_seconds:
-        description: 'Wall-clock budget per shard (seconds; GH max 21600)'
-        required: false
+        description: 'Wall-clock budget per shard in seconds'
         default: '18000'
       window_hours:
-        description: 'Window size in hours (default 12 matches the twice-daily schedule)'
-        required: false
+        description: 'Window length in hours'
         default: '12'
-      max_msgs:
-        description: 'Per-shard message cap (0 = unlimited)'
-        required: false
-        default: '0'
-      group_suffix:
-        description: 'Optional group suffix to fork from prior runs'
-        required: false
-        default: ''
-      targets:
-        description: 'Optional JSON array overriding the matrix; e.g. ''[{"topic":"newly_registered_domains_measurements","shard":3,"shard_count":11,"format":"avro_dns"}]''. Each entry needs topic/shard/shard_count/format. Empty = full matrix from .github/shards.json.'
-        required: false
-        default: ''
       day:
-        description: 'Override the UTC date the run targets (YYYY-MM-DD). Empty = today UTC at job start.'
-        required: false
+        description: 'UTC date of the window end (YYYY-MM-DD)'
         default: ''
       hour:
-        description: 'Override the window-end hour (00 or 12, UTC). Empty = pick nearest preceding 12h boundary from current UTC time.'
-        required: false
+        description: 'UTC hour of the window end (00 or 12)'
         default: ''
+      targets:
+        description: 'Optional JSON array of planned {topic, shard} targets'
+        default: ''
+      group_suffix:
+        description: 'Optional group-ID suffix'
+        default: ''
+      smoke:
+        description: 'Read a small range from every partition without publishing'
+        type: boolean
+        default: false
+      max_msgs:
+        description: 'Maximum messages per partition in smoke mode (0 means 256)'
+        default: '0'
 
 permissions:
   contents: write
+  actions: write
 
-# Prevent concurrent runs (scheduled cron + manual dispatch racing on the
-# same Release / consumer groups). New run waits if one is in progress.
 concurrency:
   group: consume
   cancel-in-progress: false
 
 jobs:
   plan:
-    # Emit the matrix for the consume job. Default: full plan from
-    # .github/shards.json. When `targets` input is set, use it as-is so
-    # callers (e.g. retry.yml) can run any subset of (topic, shard, shard_count).
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
-      matrix: ${{ steps.set.outputs.matrix }}
-      day: ${{ steps.window.outputs.day }}
-      hour: ${{ steps.window.outputs.hour }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_jobs: ${{ steps.plan.outputs.has_jobs }}
+      label: ${{ steps.plan.outputs.label }}
       tag: ${{ steps.window.outputs.tag }}
       start_ms: ${{ steps.window.outputs.start_ms }}
       end_ms: ${{ steps.window.outputs.end_ms }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Set window
         id: window
         env:
           SCHEDULE: ${{ github.event.schedule }}
-          WINDOW_HOURS: ${{ github.event.inputs.window_hours || '12' }}
-          DAY_INPUT: ${{ github.event.inputs.day }}
-          HOUR_INPUT: ${{ github.event.inputs.hour }}
+          WINDOW_HOURS: ${{ inputs.window_hours || '12' }}
+          DAY_INPUT: ${{ inputs.day }}
+          HOUR_INPUT: ${{ inputs.hour }}
         run: python3 scripts/snapshot_window.py >> "$GITHUB_OUTPUT"
 
-      - id: set
+      - name: Discover Kafka partitions and plan missing shards
+        id: plan
         env:
-          TARGETS: ${{ github.event.inputs.targets }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.window.outputs.tag }}
+          START_MS: ${{ steps.window.outputs.start_ms }}
+          END_MS: ${{ steps.window.outputs.end_ms }}
+          TARGETS: ${{ inputs.targets }}
+          MAX_MSGS: ${{ inputs.max_msgs || '0' }}
+          SMOKE: ${{ inputs.smoke || false }}
         run: |
           set -euo pipefail
-          if [ -n "$TARGETS" ]; then
-            INCLUDE="$TARGETS"
-          else
-            INCLUDE=$(jq -c '[to_entries[] as $e | range(0; $e.value.shards) | {topic: $e.key, shard: ., shard_count: $e.value.shards, format: $e.value.format}]' .github/shards.json)
-          fi
-          MATRIX=$(jq -nc --argjson inc "$INCLUDE" '{include: $inc}')
-          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
-          echo "Plan ($(echo "$INCLUDE" | jq 'length') jobs):"
-          echo "$INCLUDE" | jq
+          pip install --quiet confluent-kafka==2.16.2
+          args=(--repo "$GITHUB_REPOSITORY" --tag "$TAG" --start-ms "$START_MS" --end-ms "$END_MS"
+                --targets "$TARGETS" --max-msgs "$MAX_MSGS")
+          if [ "$SMOKE" = true ]; then args+=(--smoke); fi
+          python3 -m scripts.snapshot_capture plan "${args[@]}"
 
   consume:
     needs: plan
+    if: needs.plan.outputs.has_jobs == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 20
-      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: Install deps
-        run: |
-          pip install --quiet fastavro confluent-kafka==2.16.2 pyarrow
-          python -c 'from confluent_kafka import libversion; print("librdkafka:", libversion()[0])'
+        run: pip install --quiet fastavro==1.13.1 confluent-kafka==2.16.2 pyarrow==24.0.0
 
-      - name: Consume + extract
+      - name: Consume and verify the planned offset range
         id: extract
         env:
           KAFKA_BROKER: kafka.zonestream.openintel.nl:9092
-          # GitHub-hosted runners can resolve the broker AAAA record without an IPv6 route.
           KAFKA_BROKER_ADDRESS_FAMILY: v4
-          RUN_SECONDS: ${{ github.event.inputs.run_seconds || '18000' }}
-          MAX_MSGS: ${{ github.event.inputs.max_msgs || '0' }}
+          TOPIC: ${{ matrix.topic }}
+          PARTITION: ${{ matrix.partition }}
+          SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ matrix.shard_count }}
-          GROUP_SUFFIX: ${{ github.event.inputs.group_suffix || '' }}
+          FORMAT: ${{ matrix.format }}
+          START_OFFSET: ${{ matrix.start }}
+          END_OFFSET: ${{ matrix.end }}
+          START_MS: ${{ needs.plan.outputs.start_ms }}
+          END_MS: ${{ needs.plan.outputs.end_ms }}
+          RUN_SECONDS: ${{ inputs.run_seconds || '18000' }}
+          GROUP_SUFFIX: ${{ inputs.group_suffix }}
         run: |
-          OUTDIR="observations/${{ needs.plan.outputs.day }}-${{ needs.plan.outputs.hour }}"
-          mkdir -p "$OUTDIR"
-          # Dispatch to the format-appropriate consumer; both produce Parquet
-          # (zstd-3, dict-encoded). avro_dns extracts dedup'd DNS observations;
-          # json parses the raw JSON payload into a per-topic schema. Identical
-          # output extension keeps retry.yml's filename detection trivial.
-          case "${{ matrix.format }}" in
-            avro_dns) SCRIPT=scripts/consume_group.py ;;
-            json)     SCRIPT=scripts/consume_json.py ;;
-            *) echo "Unknown matrix.format='${{ matrix.format }}'"; exit 1 ;;
+          set -euo pipefail
+          case "$FORMAT" in
+            avro_dns) script=scripts/consume_group.py ;;
+            json) script=scripts/consume_json.py ;;
+            *) echo "Unknown format: $FORMAT" >&2; exit 1 ;;
           esac
-          OBS="$OUTDIR/${{ matrix.topic }}.shard-${{ matrix.shard }}.parquet"
-          GROUP="gha-${{ github.event.repository.name }}-${{ matrix.topic }}-shard${{ matrix.shard }}${GROUP_SUFFIX}"
-          python "$SCRIPT" \
-            --topic ${{ matrix.topic }} \
-            --group "$GROUP" \
-            --start-ms ${{ needs.plan.outputs.start_ms }} \
-            --end-ms ${{ needs.plan.outputs.end_ms }} \
-            --shard-index ${{ matrix.shard }} \
-            --shard-count "$SHARD_COUNT" \
-            --run-seconds "$RUN_SECONDS" \
-            --max-msgs "$MAX_MSGS" \
-            --out-obs "$OBS"
-          ROWS=$(python -c 'import sys; import pyarrow.parquet as pq; print(pq.read_metadata(sys.argv[1]).num_rows)' "$OBS")
-          if [ "$ROWS" -eq 0 ]; then
-            echo "::error::Shard produced zero observations"
-            exit 1
-          fi
-          ls -lh "$OBS"
-          echo "obs_rows=$ROWS" >> $GITHUB_OUTPUT
-          echo "obs_size_bytes=$(stat -c %s "$OBS")" >> $GITHUB_OUTPUT
-          echo "obs_path=$OBS" >> $GITHUB_OUTPUT
+          obs="$RUNNER_TEMP/$TOPIC.shard-$SHARD.parquet"
+          group="gha-${GITHUB_REPOSITORY#*/}-$TOPIC-p$PARTITION-shard$SHARD$GROUP_SUFFIX"
+          python3 "$script" --topic "$TOPIC" --group "$group" --partition "$PARTITION" \
+            --shard-index "$SHARD" --shard-count "$SHARD_COUNT" \
+            --start-ms "$START_MS" --end-ms "$END_MS" --start-offset "$START_OFFSET" --end-offset "$END_OFFSET" \
+            --run-seconds "$RUN_SECONDS" --out-obs "$obs"
+          rows=$(python3 -c 'import sys, pyarrow.parquet as pq; print(pq.read_metadata(sys.argv[1]).num_rows)' "$obs")
+          echo "path=$obs" >> "$GITHUB_OUTPUT"
+          echo "$TOPIC[$PARTITION] offsets [$START_OFFSET, $END_OFFSET), $rows observation rows" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload as Release asset
+      - name: Upload verified shard
+        if: ${{ !inputs.smoke }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ needs.plan.outputs.tag }}"
-          DAY="${{ needs.plan.outputs.day }}"
-          HOUR="${{ needs.plan.outputs.hour }}"
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-              --title "DNS tracking ${DAY} ${HOUR}:00 UTC" \
-              --notes "Per-topic per-shard observation streams extracted from OpenINTEL Zonestream topics — 12h window ending ${DAY}T${HOUR}:00:00Z."
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
-            "${{ steps.extract.outputs.obs_path }}"
+          TAG: ${{ needs.plan.outputs.tag }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          OBS: ${{ steps.extract.outputs.path }}
+        run: gh release upload "$TAG" "$OBS#$LABEL" -R "$GITHUB_REPOSITORY" --clobber
 
-      - name: Job summary
+  finalize:
+    needs: [plan, consume]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !inputs.smoke }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify the Release and dispatch its parking report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          echo "### ${{ matrix.topic }} shard ${{ matrix.shard }} on ${{ needs.plan.outputs.tag }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- obs: ${{ steps.extract.outputs.obs_rows }} rows, $(numfmt --to=iec ${{ steps.extract.outputs.obs_size_bytes }})" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          python3 -m scripts.snapshot_capture finish --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+          gh workflow run parking_daily.yml -R "$GITHUB_REPOSITORY" -f snap_tag="$TAG"

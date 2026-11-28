@@ -154,6 +154,23 @@ def all_releases():
         page += 1
 
 
+def ready_assets(release: dict) -> list[dict]:
+    """Defer new-style snapshots until the verified completion marker exists."""
+    if release.get("draft"):
+        return []
+    assets = [a for a in release.get("assets", []) if a.get("state") == "uploaded"]
+    by_name = {a["name"]: a for a in assets}
+    plan = by_name.get("capture-plan.json")
+    marker = by_name.get("capture-complete.json")
+    if plan is None and marker is None:
+        return assets
+    label = (marker or {}).get("label") or ""
+    if plan is None or not re.fullmatch(r"capture-v1:[a-f0-9]{64}", label):
+        log(f"defer {release['tag_name']}: Kafka capture is still incomplete")
+        return []
+    return [a for a in assets if a.get("label") == label and a.get("digest")]
+
+
 def parse_date(s: str) -> str:
     datetime.strptime(s, "%Y-%m-%d")
     return s
@@ -212,7 +229,7 @@ def main() -> int:
     pending: list[tuple[str, str, str, str, bool, dict]] = []  # tag, date, hour, topic, is_sample, asset
     already_ok = 0
     for date_str, hour, rel in releases:
-        for asset in rel.get("assets", []):
+        for asset in ready_assets(rel):
             m = ASSET_RE.match(asset["name"])
             if not m:
                 continue

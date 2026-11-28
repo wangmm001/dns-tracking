@@ -1,33 +1,20 @@
 name: retry-missing-shards
 
-# Scan the most recent consume window's snap-YYYY-MM-DD-HH Release for shards
-# listed in .github/shards.json that didn't land (consume.yml job failed or
-# got dropped), then re-dispatch consume.yml targeting only the missing
-# (topic, shard, shard_count, format) entries.
-#
-# Runs twice daily, 4h after each main consume fire (00:30 + 4h = 04:30,
-# 12:30 + 4h = 16:30 UTC). Re-dispatch enters consume.yml's
-# `concurrency: consume` queue, so if the main run is somehow still going,
-# retry waits.
-
 on:
   schedule:
-    - cron: '30 4 * * *'
-    - cron: '30 16 * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       day:
-        description: 'UTC date to check (YYYY-MM-DD); empty = today UTC at retry-time'
-        required: false
+        description: 'UTC date of the window end'
         default: ''
       hour:
-        description: 'Window-end hour to check (00 or 12, UTC); empty = nearest preceding 12h boundary from current UTC time'
-        required: false
+        description: 'UTC hour of the window end (00 or 12)'
         default: ''
       dry_run:
-        description: 'If "true", only print missing shards; do not dispatch consume.yml'
-        required: false
-        default: 'false'
+        description: 'Report the next stage without dispatching'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,79 +27,35 @@ concurrency:
 jobs:
   scan-and-dispatch:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set window
+      - name: Select the latest due window
         id: window
         env:
-          SCHEDULE: ${{ github.event.schedule }}
-          DAY_INPUT: ${{ github.event.inputs.day }}
-          HOUR_INPUT: ${{ github.event.inputs.hour }}
-        run: python3 scripts/snapshot_window.py >> "$GITHUB_OUTPUT"
+          DAY_INPUT: ${{ inputs.day }}
+          HOUR_INPUT: ${{ inputs.hour }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from datetime import datetime, timedelta, timezone
+          from scripts.snapshot_window import snapshot_window
+          now = datetime.now(timezone.utc)
+          if os.environ["EVENT"] == "schedule":
+              now -= timedelta(hours=1)
+          win = snapshot_window(now, day=os.environ["DAY_INPUT"], hour=os.environ["HOUR_INPUT"])
+          print("tag=" + win["tag"])
+          PY
 
-      - name: Compute missing shards and dispatch
+      - name: Resume unfinished snapshot stage
         env:
           GH_TOKEN: ${{ github.token }}
-          DAY: ${{ steps.window.outputs.day }}
-          HOUR: ${{ steps.window.outputs.hour }}
           TAG: ${{ steps.window.outputs.tag }}
-          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           set -euo pipefail
-
-          echo "Checking $TAG in $GITHUB_REPOSITORY"
-
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            EXISTING=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name]')
-          else
-            echo "Release $TAG does not exist — every shard counts as missing."
-            EXISTING='[]'
-          fi
-          echo "Existing assets: $EXISTING"
-
-          # All formats now produce .parquet (avro_dns: dedup'd DNS observations;
-          # json: per-topic structured Parquet via consume_json.py).
-          MISSING=$(jq -nc \
-            --slurpfile exp .github/shards.json \
-            --argjson have "$EXISTING" '
-            [
-              $exp[0] | to_entries[] as $e |
-              range(0; $e.value.shards) as $i |
-              ($e.key + ".shard-" + ($i|tostring) + ".parquet") as $name |
-              if any($have[]; . == $name) then empty
-              else {topic: $e.key, shard: $i, shard_count: $e.value.shards, format: $e.value.format} end
-            ]')
-
-          COUNT=$(echo "$MISSING" | jq 'length')
-          echo "Missing: $COUNT shard(s)"
-          echo "$MISSING" | jq
-
-          {
-            echo "## Retry scan for ${TAG}"
-            echo ""
-            echo "- Missing shards: **${COUNT}**"
-            if [ "$COUNT" -gt 0 ]; then
-              echo ""
-              echo '```json'
-              echo "$MISSING" | jq
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$COUNT" -eq 0 ]; then
-            echo "All shards present — nothing to retry."
-            exit 0
-          fi
-
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "dry_run=true — not dispatching."
-            exit 0
-          fi
-
-          gh workflow run consume.yml \
-            -R "$GITHUB_REPOSITORY" \
-            -f targets="$MISSING" \
-            -f day="$DAY" \
-            -f hour="$HOUR"
-          echo "Dispatched consume.yml with targets ($COUNT shards) for ${TAG}"
+          args=()
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          python3 -m scripts.snapshot_retry "$TAG" --repo "$GITHUB_REPOSITORY" "${args[@]}"
