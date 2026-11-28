@@ -16,6 +16,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,18 +24,20 @@ import time
 from pathlib import Path
 
 from scripts.parking_common import (
-    REPO_DEFAULT, load_providers, parse_snap_tag, shard_urls,
+    REPO_DEFAULT, gh_download_asset, gh_upload_assets, load_providers, parse_snap_tag, shard_urls,
 )
+
+from scripts.snapshot_assets import STATE_APPLIED, download_json, release_assets, snapshot_urls, upload
 
 
 def build_today_ns_sql(snap_tag: str, shards_config: str, repo: str,
-                       active_providers: list) -> str:
+                       active_providers: list, urls=None) -> str:
     """Return a SQL block that produces a `today_ns` temp table.
 
     Columns: provider, domain, ns_set, source_topics, first_ms, last_ms,
     observations.
     """
-    urls = shard_urls(snap_tag, shards_config, repo)
+    urls = urls or shard_urls(snap_tag, shards_config, repo)
     avro_topics = [
         "newly_registered_domains_measurements",
         "newly_registered_fqdn_measurements",
@@ -114,19 +117,18 @@ def write_manifest(workdir: Path, snap_tag: str, runtime_s: float,
     return manifest
 
 
-def build_seen_write_sql(year: str, snap_tag: str,
-                        existing_seen: Path | None,
-                        out_path: Path) -> str:
+def build_seen_write_sql(snap_tag: str, existing_seen: list[Path], out_path: Path) -> str:
     """Merge today_new_ct into existing seen-YYYY.parquet (if any) and write
     the merged result to out_path."""
     base = (
         f"SELECT provider, domain, '{snap_tag}' AS first_snap, first_ms "
         f"FROM today_new_ct"
     )
-    if existing_seen is not None:
+    if existing_seen:
+        files = ", ".join(f"'{path}'" for path in existing_seen)
         union = (
-            f"SELECT provider, domain, first_snap, first_ms "
-            f"FROM read_parquet('{existing_seen}')"
+            "SELECT provider, domain, first_snap, first_ms "
+            f"FROM read_parquet([{files}], union_by_name=true)"
         )
         merged = f"({base})\nUNION ALL\n({union})"
     else:
@@ -145,7 +147,7 @@ TO '{out_path}' (FORMAT 'parquet', COMPRESSION 'zstd');
 """
 
 
-def build_ct_signal_sql(snap_tag: str, shards_config: str, repo: str) -> str:
+def build_ct_signal_sql(snap_tag: str, shards_config: str, repo: str, urls=None) -> str:
     """Add ct_sources and ct_fingerprints to today_new via apex-level
     LEFT JOIN with certstream_domains in the same snap.
 
@@ -153,7 +155,7 @@ def build_ct_signal_sql(snap_tag: str, shards_config: str, repo: str) -> str:
     domain (matches .com/.net/.io etc; misses .co.uk-style ccTLD2LDs, which
     are absent from upstream data anyway).
     """
-    ct_urls = shard_urls(snap_tag, shards_config, repo)["certstream_domains"]
+    ct_urls = (urls or shard_urls(snap_tag, shards_config, repo))["certstream_domains"]
     url_list_sql = ",\n    ".join(f"'{u}'" for u in ct_urls)
     return f"""
 CREATE OR REPLACE TEMP TABLE ct_unnest AS
@@ -164,11 +166,14 @@ WITH cs AS (
   ])
   WHERE domain_list IS NOT NULL
 )
-SELECT
-  array_to_string(list_slice(string_split(raw_d, '.'), -2, -1), '.') AS apex,
-  source, fingerprint
-FROM cs
-WHERE raw_d <> '';
+SELECT apex, source, fingerprint
+FROM (
+  SELECT array_to_string(list_slice(string_split(raw_d, '.'), -2, -1), '.') AS apex,
+         source, fingerprint
+  FROM cs
+  WHERE raw_d <> ''
+) c
+SEMI JOIN (SELECT DISTINCT domain FROM today_new) t ON c.apex = t.domain;
 
 CREATE OR REPLACE TEMP TABLE today_new_ct AS
 SELECT
@@ -191,7 +196,7 @@ def download_seen_years(state_release: str, repo: str, dest: Path,
         return []
     from scripts.parking_common import gh_release_assets, gh_download_asset
     have = gh_release_assets(state_release, repo)
-    matching = sorted(n for n in have if n.startswith("seen-") and n.endswith(".parquet"))
+    matching = sorted(n for n in have if re.fullmatch(r"seen-\d{4}(?:\.pending-\d{4}-\d{2}-\d{2}-(?:00|12))?\.parquet", n))
     out: list[Path] = []
     for name in matching:
         path = Path(gh_download_asset(state_release, name, str(dest), repo))
@@ -217,34 +222,6 @@ ANTI JOIN seen USING (provider, domain);
 """
 
 
-def verify_snap_complete(snap_tag: str, shards_config: str, repo: str,
-                         retry_after_s: int = 300,
-                         max_retries: int = 1) -> None:
-    """Sleep+retry until all shards from shards.json have landed on the
-    snap-* release; raise after max_retries if still incomplete."""
-    from scripts.parking_common import gh_release_assets
-    expected_files = set()
-    cfg = json.load(open(shards_config))
-    for topic, meta in cfg.items():
-        for i in range(meta["shards"]):
-            expected_files.add(f"{topic}.shard-{i}.parquet")
-    for attempt in range(max_retries + 1):
-        have = set(gh_release_assets(snap_tag, repo))
-        missing = expected_files - have
-        if not missing:
-            print(f"snap_tag={snap_tag} complete ({len(have)} assets)",
-                  file=sys.stderr)
-            return
-        print(f"snap_tag={snap_tag} missing {len(missing)}: "
-              f"{sorted(missing)[:3]}…", file=sys.stderr)
-        if attempt == max_retries:
-            raise RuntimeError(
-                f"snap {snap_tag} still missing {len(missing)} shards after "
-                f"{attempt + 1} checks"
-            )
-        time.sleep(retry_after_s)
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("snap_tag", help="snap-YYYY-MM-DD-HH")
@@ -258,12 +235,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true",
                    help="Skip state download and all uploads; outputs go to --workdir")
     p.add_argument("--force-incomplete", action="store_true",
-                   help="Run even if snap-* release is missing shards")
+                   help="Preview available shards during a dry run")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.force_incomplete and not args.dry_run:
+        raise ValueError("--force-incomplete requires --dry-run")
     date, hour = parse_snap_tag(args.snap_tag)
     print(f"snap_tag={args.snap_tag} date={date} hour={hour}", file=sys.stderr)
 
@@ -278,126 +257,102 @@ def main(argv: list[str] | None = None) -> int:
     print(f"providers: {len(active)} active / {len(providers)} total",
           file=sys.stderr)
 
-    if not args.force_incomplete:
-        verify_snap_complete(args.snap_tag, args.shards_config, args.repo)
-    else:
-        print(f"--force-incomplete: skipping shard verification",
-              file=sys.stderr)
-
-    sql_file = workdir / "delta.sql"
-    today_ns_sql = build_today_ns_sql(
-        args.snap_tag, args.shards_config, args.repo, active,
-    )
+    delta_tag = f"{args.delta_release_prefix}{args.snap_tag.removeprefix('snap-')}"
+    published = {} if args.dry_run else (release_assets(args.repo, delta_tag) or {})
+    if STATE_APPLIED in published:
+        print(f"{delta_tag}: already published and applied to seen state", file=sys.stderr)
+        return 0
 
     seen_dir = workdir / "seen"
     seen_dir.mkdir(exist_ok=True)
-    seen_paths = download_seen_years(args.state_release, args.repo,
-                                     seen_dir, args.dry_run)
-    print(f"loaded {len(seen_paths)} seen-YYYY.parquet year(s)",
-          file=sys.stderr)
-
-    anti_join_sql = build_anti_join_sql(seen_paths)
-    ct_sql = build_ct_signal_sql(args.snap_tag, args.shards_config, args.repo)
-
-    t0 = time.time()
-
-    # Phase 1: build today_new_ct + report counts.
-    sql_file.write_text(
+    seen_paths = download_seen_years(args.state_release, args.repo, seen_dir, args.dry_run)
+    year = date[:4]
+    existing = [path for path in seen_paths if path.name.startswith(f"seen-{year}.")]
+    final = workdir / f"seen-{year}.parquet"
+    env_sql = (
         "INSTALL httpfs; LOAD httpfs;\n"
         "SET memory_limit='6GB';\n"
         "SET enable_progress_bar=false;\n"
-        f"{today_ns_sql}\n"
-        f"{anti_join_sql}\n"
-        f"{ct_sql}\n"
     )
+    manifest = workdir / "manifest.json"
+    sql_file = workdir / "delta.sql"
 
-    # Phase 2: export per-provider files.
-    export_sql = build_export_sql(workdir, active)
-    counts_file = workdir / "counts.csv"
-    sql_file.write_text(sql_file.read_text() + export_sql + f"""
+    if "manifest.json" in published:
+        # A previous run published the delta but did not finish applying seen state.
+        # Reuse that delta so retries cannot replace it with an empty anti-join.
+        saved = download_json(args.repo, delta_tag, "manifest.json")
+        if saved["snap_tag"] != args.snap_tag:
+            raise RuntimeError(f"{delta_tag}: wrong snap_tag in published manifest")
+        names = [f"delta.{p['name']}.parquet" for p in saved["providers"]]
+        if not names or any(n not in published for n in names):
+            raise RuntimeError(f"{delta_tag}: published delta is missing provider files")
+        files = [gh_download_asset(delta_tag, n, str(workdir), args.repo) for n in names]
+        parquet = ", ".join(f"'{file}'" for file in files)
+        sql_file.write_text(
+            env_sql + f"CREATE TEMP TABLE today_new_ct AS SELECT * FROM read_parquet([{parquet}]);\n"
+            + build_seen_write_sql(args.snap_tag, existing, final)
+        )
+        with sql_file.open() as stream:
+            subprocess.run(["duckdb"], stdin=stream, check=True)
+    else:
+        urls, legacy = snapshot_urls(args.repo, args.snap_tag, args.shards_config,
+                                     allow_incomplete=args.force_incomplete)
+        print(f"{args.snap_tag}: {sum(map(len, urls.values()))} input shards; legacy={legacy}", file=sys.stderr)
+        today_ns_sql = build_today_ns_sql(args.snap_tag, args.shards_config, args.repo, active, urls)
+        anti_join_sql = build_anti_join_sql(seen_paths)
+        ct_sql = build_ct_signal_sql(args.snap_tag, args.shards_config, args.repo, urls)
+        counts_file = workdir / "counts.csv"
+        counts_sql = f"""
 COPY (
   SELECT provider,
          COUNT(*) AS new_today,
          COUNT(*) FILTER (WHERE ct_sources IS NOT NULL AND len(ct_sources) > 0) AS with_ct
   FROM today_new_ct GROUP BY provider
 ) TO '{counts_file}' (HEADER, FORMAT 'csv');
-""")
-    print(f"wrote SQL to {sql_file}", file=sys.stderr)
-    # Read SQL via stdin (not -f): the -f flag was added in DuckDB CLI 1.4;
-    # the GH Actions runner pins an older version that treats the path as a DB.
-    with open(sql_file) as fh:
-        subprocess.run(["duckdb"], stdin=fh, check=True)
+"""
+        sql = env_sql + today_ns_sql + anti_join_sql + ct_sql + build_export_sql(workdir, active) + counts_sql
+        if not args.dry_run:
+            sql += build_seen_write_sql(args.snap_tag, existing, final)
+        sql_file.write_text(sql)
+        t0 = time.monotonic()
+        with sql_file.open() as stream:
+            subprocess.run(["duckdb"], stdin=stream, check=True)
 
-    # Parse counts.csv.
-    counts: dict[str, int]    = {}
-    ct_counts: dict[str, int] = {}
-    with open(counts_file) as f:
-        for row in csv.DictReader(f):
-            counts[row["provider"]]    = int(row["new_today"])
-            ct_counts[row["provider"]] = int(row["with_ct"])
-    # Provider with zero new domains: csv has no row; backfill 0.
-    for p in active:
-        counts.setdefault(p.name, 0)
-        ct_counts.setdefault(p.name, 0)
+        counts = {p.name: 0 for p in active}
+        ct_counts = {p.name: 0 for p in active}
+        with counts_file.open() as stream:
+            for row in csv.DictReader(stream):
+                counts[row["provider"]] = int(row["new_today"])
+                ct_counts[row["provider"]] = int(row["with_ct"])
+        cfg_version = json.load(open(args.config))["version"]
+        manifest = write_manifest(workdir, args.snap_tag, time.monotonic() - t0, cfg_version, counts, ct_counts)
+        if args.dry_run:
+            print(f"DRY RUN: outputs in {workdir}", file=sys.stderr)
+            return 0
 
-    runtime = time.time() - t0
-    cfg_version = json.load(open(args.config))["version"]
-    manifest = write_manifest(workdir, args.snap_tag, runtime, cfg_version,
-                              counts, ct_counts)
-    print(f"wrote {manifest}", file=sys.stderr)
+        delta_files = sorted(workdir.glob("delta.*.parquet")) + sorted(workdir.glob("delta.*.jsonl"))
+        gh_upload_assets(delta_tag, [str(p) for p in delta_files], args.repo,
+                         title=f"Parking delta {args.snap_tag.removeprefix('snap-')}")
+        # Attach the manifest only after all of the reusable delta files exist.
+        upload(args.repo, delta_tag, manifest)
 
-    if args.dry_run:
-        print(f"DRY RUN: outputs in {workdir}", file=sys.stderr)
-        return 0
-
-    from scripts.parking_common import gh_upload_assets
-    delta_tag = f"{args.delta_release_prefix}{args.snap_tag.removeprefix('snap-')}"
-    # Skip 0-byte files: empty .jsonl (provider had no new domains this snap)
-    # is 0 bytes, and gh release upload rejects 0-byte assets with HTTP 400
-    # "Bad Content-Length". Empty parquets carry a valid footer (~1-2 KB) and
-    # always upload, preserving the "every provider gets a parquet" guarantee
-    # from spec §5.2.
-    delta_files: list[str] = []
-    skipped = 0
-    for p in sorted(workdir.glob("delta.*.parquet")) + sorted(workdir.glob("delta.*.jsonl")):
-        if p.stat().st_size == 0:
-            skipped += 1
-            continue
-        delta_files.append(str(p))
-    delta_files.append(str(manifest))
-    gh_upload_assets(
-        delta_tag, delta_files, args.repo,
-        title=f"Parking delta {args.snap_tag.removeprefix('snap-')}",
-    )
-    print(f"uploaded {len(delta_files)} assets ({skipped} skipped, 0-byte) to {delta_tag}",
-          file=sys.stderr)
-
-    # Append to seen-YYYY for the current year (snap date).
-    year = date[:4]
-    existing = workdir / "seen" / f"seen-{year}.parquet"
-    existing = existing if existing.exists() else None
-    out_seen = workdir / f"seen-{year}.parquet.new"
-    seen_sql = build_seen_write_sql(year, args.snap_tag, existing, out_seen)
-    seen_sql_file = workdir / "seen.sql"
-    seen_sql_file.write_text(
-        "INSTALL httpfs; LOAD httpfs;\n"
-        "SET memory_limit='6GB';\n"
-        # today_new_ct must be regenerated in this fresh duckdb invocation
-        # since the previous one exited; for now, re-run the full SQL chain.
-        + sql_file.read_text() + seen_sql
-    )
-    with open(seen_sql_file) as fh:
-        subprocess.run(["duckdb"], stdin=fh, check=True)
-
-    # Atomic upload: rename .new → seen-YYYY.parquet and upload with --clobber.
-    final = workdir / f"seen-{year}.parquet"
-    out_seen.replace(final)
-    gh_upload_assets(args.state_release, [str(final)], args.repo,
-                     title="Parking-NS seen state")
-    print(f"uploaded seen-{year}.parquet to {args.state_release}",
-          file=sys.stderr)
+    # Keep a recoverable copy until GitHub has accepted replacement of the
+    # conventional seen file. A failed --clobber cannot erase all seen state.
+    suffix = args.snap_tag.removeprefix("snap-")
+    pending = final.with_name(f"seen-{year}.pending-{suffix}.parquet")
+    state = release_assets(args.repo, args.state_release) or {}
+    if pending.name not in state:
+        pending.hardlink_to(final)
+        gh_upload_assets(args.state_release, [str(pending)], args.repo, title="Parking-NS seen state")
+    gh_upload_assets(args.state_release, [str(final)], args.repo, title="Parking-NS seen state")
+    marker = workdir / STATE_APPLIED
+    marker.write_text(json.dumps({"snap_tag": args.snap_tag, "state": final.name}) + "\n")
+    upload(args.repo, delta_tag, marker)
+    # Pending leftovers are safe inputs if removal fails or the runner stops.
+    subprocess.run(["gh", "release", "delete-asset", args.state_release, pending.name,
+                    "-R", args.repo, "--yes"], check=False)
+    print(f"{delta_tag}: delta published and seen state applied", file=sys.stderr)
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

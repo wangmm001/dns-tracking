@@ -8,6 +8,7 @@ from pathlib import Path
 
 PLAN = "capture-plan.json"
 COMPLETE = "capture-complete.json"
+STATE_APPLIED = "state-applied.json"
 
 
 def release(repo, tag):

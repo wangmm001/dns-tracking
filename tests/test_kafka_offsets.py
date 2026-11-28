@@ -84,3 +84,23 @@ def test_empty_window_is_an_error_for_every_consumer(monkeypatch, no_wait):
 
     consumer.close.assert_called_once_with()
     no_wait.assert_not_called()
+
+
+def test_planning_does_not_accept_a_retention_truncated_window(monkeypatch):
+    consumer = Mock()
+    consumer.get_watermark_offsets.return_value = (100, 180)
+    consumer.offsets_for_times.side_effect = [result(100), result(160)]
+    monkeypatch.setattr(kafka_offsets, "retained_timestamp", Mock(return_value=1100))
+    with pytest.raises(RuntimeError, match="outside Kafka retention"):
+        kafka_offsets.partition_window(consumer, "topic", 2, 1000, 2000)
+    assert [call.args[0][0].partition for call in consumer.offsets_for_times.call_args_list] == [2, 2]
+
+
+def test_planned_shard_refuses_to_move_the_requested_offsets(monkeypatch):
+    consumer = Mock()
+    consumer.get_watermark_offsets.return_value = (105, 200)
+    monkeypatch.setattr(kafka_offsets, "Consumer", Mock(return_value=consumer))
+    with pytest.raises(RuntimeError, match="outside the broker range"):
+        kafka_offsets.open_planned_shard({}, "topic", 3, 100, 150)
+    assert consumer.get_watermark_offsets.call_args.args[0].partition == 3
+    consumer.close.assert_called_once_with()

@@ -10,6 +10,7 @@ parking-audit-YYYY-MM release, plus a GitHub Issue summarizing findings.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import subprocess
 import sys
@@ -18,9 +19,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from scripts.parking_common import (
-    REPO_DEFAULT, gh_release_assets, gh_upload_assets, load_providers,
-    parse_snap_tag, shard_urls,
+    REPO_DEFAULT, gh_upload_assets, load_providers, shard_urls,
 )
+from scripts.snapshot_assets import IncompleteSnapshot, snapshot_urls
 
 
 def parse_args(argv=None):
@@ -40,30 +41,48 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
-def recent_snap_tags(repo: str, days: int) -> list[str]:
-    proc = subprocess.run(
-        ["gh", "release", "list", "-R", repo, "-L", "1000",
-         "--json", "tagName", "--jq", ".[].tagName"],
-        capture_output=True, text=True, check=True,
-    )
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-    tags = []
-    for tag in proc.stdout.splitlines():
+REGDOM = "newly_registered_domains_measurements"
+
+
+def recent_snap_tags(now: datetime, days: int) -> list[str]:
+    """Expected UTC half-day windows, including slots with no release."""
+    start = now.date() - timedelta(days=days)
+    return [
+        f"snap-{day}-{hour:02d}"
+        for day in (start + timedelta(days=i) for i in range(days + 1))
+        for hour in (0, 12)
+        if day < now.date() or hour <= now.hour
+    ]
+
+
+def audit_sources(tags, repo, config_path):
+    def inspect(tag):
         try:
-            d, _ = parse_snap_tag(tag)
-        except ValueError:
-            continue
-        if d >= cutoff:
-            tags.append(tag)
-    return sorted(tags)
+            urls, legacy = snapshot_urls(repo, tag, config_path, topics=(REGDOM,))
+        except IncompleteSnapshot as exc:
+            return tag, None, False, str(exc)
+        return tag, urls[REGDOM], legacy, None
+
+    verified = {}
+    legacy = []
+    skipped = []
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        for tag, urls, old_format, reason in pool.map(inspect, tags):
+            if urls is None:
+                skipped.append(reason)
+            else:
+                verified[tag] = urls
+                if old_format:
+                    legacy.append(tag)
+    return verified, legacy, skipped
 
 
 def build_topk_sql(tags: list[str], shards_config: str, repo: str,
                    topk: int, out_path: Path, temp_dir: Path,
-                   memory_limit: str = "8GB") -> str:
+                   memory_limit: str = "8GB", source_urls=None) -> str:
     urls = []
     for tag in tags:
-        urls.extend(shard_urls(tag, shards_config, repo)["newly_registered_domains_measurements"])
+        urls.extend(source_urls[tag] if source_urls is not None else shard_urls(tag, shards_config, repo)[REGDOM])
     url_list = ",\n    ".join(f"'{u}'" for u in urls)
     scan = f"""FROM read_parquet([{url_list}])
 WHERE k='ns' AND s IS NOT NULL AND d IS NOT NULL"""
@@ -186,17 +205,23 @@ def main(argv=None) -> int:
     workdir = Path(args.workdir or tempfile.mkdtemp(prefix="parking-audit-"))
     workdir.mkdir(parents=True, exist_ok=True)
 
-    tags = recent_snap_tags(args.repo, args.window_days)
+    if args.window_days < 1:
+        raise ValueError("window_days must be positive")
+    slots = recent_snap_tags(datetime.now(timezone.utc), args.window_days)
+    sources, legacy, skipped = audit_sources(slots, args.repo, args.shards_config)
+    tags = list(sources)
+    print(f"audit coverage: {len(tags)}/{len(slots)} snapshots, {len(legacy)} legacy", file=sys.stderr)
+    for reason in skipped:
+        print(f"skip incomplete snapshot: {reason}", file=sys.stderr)
     if not tags:
-        print("No snaps in window", file=sys.stderr); return 1
-    print(f"audit window: {len(tags)} snaps "
-          f"({tags[0]} → {tags[-1]})", file=sys.stderr)
+        print("No snapshot with readable domain measurement shards", file=sys.stderr)
+        return 1
 
     topk_path = workdir / "topk_ns.parquet"
     temp_dir = workdir / "duckdb_tmp"
     temp_dir.mkdir(parents=True, exist_ok=True)
     sql = build_topk_sql(tags, args.shards_config, args.repo,
-                         args.topk, topk_path, temp_dir, args.memory_limit)
+                         args.topk, topk_path, temp_dir, args.memory_limit, source_urls=sources)
     sql_file = workdir / "audit.sql"
     sql_file.write_text(sql)
     # Run against an on-disk database, not the default in-memory one: the
@@ -213,6 +238,15 @@ def main(argv=None) -> int:
 
     providers = load_providers(args.config)
     report, unhandled_count = render_report(topk_path, providers, args.window_days, tags)
+    coverage = [
+        "", "## Snapshot coverage", "",
+        f"- Included {len(tags)} of {len(slots)} expected UTC windows.",
+        f"- Legacy windows use the earlier partition-0 layout ({len(legacy)}).",
+        *[f"  - {tag}" for tag in legacy],
+        f"- Incomplete or unavailable windows ({len(skipped)}).",
+        *[f"  - {reason}" for reason in skipped],
+    ]
+    report += "\n".join(coverage) + "\n"
     report_path = workdir / "report.md"
     report_path.write_text(report)
     print(f"wrote {topk_path} and {report_path}", file=sys.stderr)

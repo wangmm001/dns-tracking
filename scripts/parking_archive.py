@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from scripts.parking_common import REPO_DEFAULT, gh_upload_assets, parse_snap_tag
+from scripts.parking_common import REPO_DEFAULT, gh_download_asset, gh_upload_assets, parse_snap_tag
+from scripts.snapshot_assets import PLAN, STATE_APPLIED, download_json, release_assets
 
 SPN_SAVE_URL = "https://web.archive.org/save"
 
@@ -151,7 +153,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    parse_snap_tag(args.snap_tag)  # validate format
+    parse_snap_tag(args.snap_tag)
+    if not re.fullmatch(r"[a-z0-9_-]+", args.provider):
+        raise ValueError(f"invalid provider: {args.provider!r}")
     workdir = Path(args.workdir or tempfile.mkdtemp(prefix="parking-archive-"))
     workdir.mkdir(parents=True, exist_ok=True)
     print(f"snap_tag={args.snap_tag} provider={args.provider} "
@@ -159,14 +163,18 @@ def main(argv: list[str] | None = None) -> int:
 
     delta_tag = f"{args.delta_release_prefix}{args.snap_tag.removeprefix('snap-')}"
     delta_asset = f"delta.{args.provider}.parquet"
+    summary_name = f"archive.{args.provider}.summary.json"
+    results_name = f"archive.{args.provider}.jsonl"
+    assets = release_assets(args.repo, delta_tag) or {}
+    if not args.dry_run:
+        upstream = release_assets(args.repo, args.snap_tag) or {}
+        if PLAN in upstream and STATE_APPLIED not in assets:
+            raise RuntimeError(f"{delta_tag}: parking state has not been applied")
+        if summary_name in assets and download_json(args.repo, delta_tag, summary_name).get("complete"):
+            print(f"{delta_tag}: archive submissions already complete", file=sys.stderr)
+            return 0
 
-    # Download delta parquet for this provider.
-    subprocess.run(
-        ["gh", "release", "download", delta_tag, "-R", args.repo,
-         "-p", delta_asset, "-D", str(workdir), "--clobber"],
-        check=True,
-    )
-    delta_path = workdir / delta_asset
+    delta_path = Path(gh_download_asset(delta_tag, delta_asset, str(workdir), args.repo))
 
     # Filter to "real new apex": source_topics array contains 'domains'.
     # This excludes CT-discovered FQDNs (which can be 3k-42k/snap and
@@ -181,84 +189,63 @@ def main(argv: list[str] | None = None) -> int:
     domains = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
     print(f"real-new-apex count: {len(domains)}", file=sys.stderr)
 
-    if args.limit > 0:
-        domains = domains[:args.limit]
-        print(f"--limit={args.limit} applied, will submit {len(domains)}",
-              file=sys.stderr)
-
-    # No new-apex domains this cycle: writing an empty archive.{provider}.jsonl
-    # and uploading it makes `gh release upload` fail with HTTP 400 Bad
-    # Content-Length (GitHub rejects 0-byte release assets). Nothing to submit,
-    # so skip the SPN loop + upload entirely and exit cleanly.
-    if not domains:
-        print("no new-apex domains this cycle; skip submit + upload",
-              file=sys.stderr)
-        return 0
-
     if args.dry_run:
-        print(f"DRY RUN: first 10 = {domains[:10]}", file=sys.stderr)
-        print(f"DRY RUN: outputs in {workdir}", file=sys.stderr)
+        sample = domains[:args.limit] if args.limit > 0 else domains
+        print(f"DRY RUN: {len(sample)} eligible domains, first 10 = {sample[:10]}", file=sys.stderr)
         return 0
 
+    # Resume from published results and keep accepted submissions on retries.
+    records = {}
+    accepted = {"queued", "no_job_id"}
+    results_file = workdir / results_name
+    if results_name in assets:
+        gh_download_asset(delta_tag, results_name, str(workdir), args.repo)
+        for line in results_file.read_text().splitlines():
+            item = json.loads(line)
+            records[item["domain"]] = item
+    pending = [domain for domain in domains if records.get(domain, {}).get("status") not in accepted]
+    selected = pending[:args.limit] if args.limit > 0 else pending
     access_key = os.environ.get("SPN_ACCESS_KEY")
     secret_key = os.environ.get("SPN_SECRET_KEY")
-    if not access_key or not secret_key:
-        print("ERROR: SPN_ACCESS_KEY and SPN_SECRET_KEY required",
-              file=sys.stderr)
+    if selected and (not access_key or not secret_key):
+        print("ERROR: SPN_ACCESS_KEY and SPN_SECRET_KEY required", file=sys.stderr)
         return 1
 
-    results_file = workdir / f"archive.{args.provider}.jsonl"
-    counts = {"queued": 0, "no_job_id": 0, "error": 0}
     rate_429 = 0
-
     t0 = time.monotonic()
-    with open(results_file, "w") as out:
-        for i, d in enumerate(domains):
-            if i > 0:
-                time.sleep(args.rate_s)
-            rec = submit_one(d, access_key, secret_key)
-            out.write(json.dumps(rec) + "\n")
-            counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+    for i, domain in enumerate(selected):
+        if i > 0:
+            time.sleep(args.rate_s)
+        record = submit_one(domain, access_key, secret_key)
+        records[domain] = record
+        if record.get("error", "").startswith("http_429"):
+            rate_429 += 1
+            print(f"  [{i+1}/{len(selected)}] 429 hit; sleep 30s", file=sys.stderr)
+            time.sleep(30)
+        if (i + 1) % 25 == 0:
+            print(f"  [{i+1}/{len(selected)}] processed", file=sys.stderr)
 
-            # SPN signals quota exhaustion via 429; back off ~30s before continuing.
-            if rec.get("error", "").startswith("http_429"):
-                rate_429 += 1
-                print(f"  [{i+1}/{len(domains)}] 429 hit; sleep 30s", file=sys.stderr)
-                time.sleep(30)
-
-            if (i + 1) % 25 == 0 or (i + 1) == len(domains):
-                print(f"  [{i+1}/{len(domains)}] queued={counts.get('queued',0)} "
-                      f"no_job_id={counts.get('no_job_id',0)} "
-                      f"error={counts.get('error',0)} 429={rate_429}",
-                      file=sys.stderr)
-
-    runtime = time.monotonic() - t0
-    summary_file = workdir / f"archive.{args.provider}.summary.json"
+    result = [records[domain] for domain in domains if domain in records]
+    summary_file = workdir / summary_name
+    queued = sum(item["status"] == "queued" for item in result)
+    no_job_id = sum(item["status"] == "no_job_id" for item in result)
+    errors = sum(item["status"] == "error" for item in result)
+    remaining = len(domains) - queued - no_job_id
     summary = {
-        "snap_tag":        args.snap_tag,
-        "provider":        args.provider,
-        "submitted":       len(domains),
-        "queued":          counts.get("queued", 0),
-        "no_job_id":       counts.get("no_job_id", 0),
-        "error":           counts.get("error", 0),
-        "rate_429_hits":   rate_429,
-        "runtime_s":       round(runtime, 1),
-        "rate_s":          args.rate_s,
-        "run_id":          os.environ.get("GITHUB_RUN_URL", ""),
+        "snap_tag": args.snap_tag, "provider": args.provider,
+        "eligible": len(domains), "submitted": len(result),
+        "queued": queued, "no_job_id": no_job_id, "error": errors,
+        "remaining": remaining, "complete": remaining == 0,
+        "rate_429_hits": rate_429, "runtime_s": round(time.monotonic() - t0, 1),
+        "rate_s": args.rate_s, "run_id": os.environ.get("GITHUB_RUN_URL", ""),
     }
-    summary_file.write_text(json.dumps(summary, indent=2))
+    if result:
+        results_file.write_text("".join(json.dumps(item) + "\n" for item in result))
+        gh_upload_assets(delta_tag, [str(results_file)], args.repo)
+    summary_file.write_text(json.dumps(summary, indent=2) + "\n")
+    gh_upload_assets(delta_tag, [str(summary_file)], args.repo)
     print(f"summary: {json.dumps(summary)}", file=sys.stderr)
-
-    gh_upload_assets(
-        delta_tag,
-        [str(results_file), str(summary_file)],
-        args.repo,
-        title=f"Parking delta {args.snap_tag.removeprefix('snap-')}",
-    )
-    print(f"uploaded {results_file.name} + {summary_file.name} to {delta_tag}",
-          file=sys.stderr)
-    return 0
-
+    return int(remaining > 0 and args.limit <= 0)
 
 if __name__ == "__main__":
     sys.exit(main())

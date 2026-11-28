@@ -1,25 +1,9 @@
 name: parking-daily
 
-# Per-snap parking-NS delta producer. Reads the most-recent snap-YYYY-MM-DD-HH
-# release after retry.yml has settled, filters by ns_suffix per
-# .github/parking_providers.json, anti-joins against the cumulative seen state
-# in `parking-state`, LEFT-JOINs CT signal, and uploads per-provider delta
-# assets to `parking-DAY-YYYY-MM-DD-HH`.
-#
-# Triggers (belt-and-suspenders):
-#   - cron: 05:00 / 17:00 UTC (30min after retry.yml)
-#   - workflow_run: when retry.yml completes successfully
-#   - workflow_dispatch with optional snap_tag and dry_run inputs
-#
-# Concurrency: serialized via `parking` group so cron+workflow_run never race
-# on seen.parquet. The second to fire is idempotent (anti-join → empty delta).
+# The capture finalizer dispatches a verified snapshot with its exact tag.
+# Standalone dispatch remains available for a historical snapshot or dry run.
 
 on:
-  schedule:
-    - cron: '0 5,17 * * *'
-  workflow_run:
-    workflows: [retry-missing-shards]
-    types: [completed]
   workflow_dispatch:
     inputs:
       snap_tag:
@@ -37,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: parking
@@ -45,11 +30,7 @@ concurrency:
 jobs:
   delta:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # On workflow_run, only fire if retry.yml succeeded — a failed retry means
-    # the snap is still missing shards and parking_delta would fail at the
-    # verify_snap_complete step anyway. cron / dispatch always run.
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
 
@@ -103,6 +84,13 @@ jobs:
           [ "$DRY_RUN" = "true" ]          && ARGS+=("--dry-run")
           [ "$FORCE_INCOMPLETE" = "true" ] && ARGS+=("--force-incomplete")
           python3 -m scripts.parking_delta "${ARGS[@]}"
+
+      - name: Dispatch archive for this snapshot
+        if: ${{ inputs.dry_run != 'true' && inputs.force_incomplete != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.snap.outputs.tag }}
+        run: gh workflow run parking_archive.yml -R "$GITHUB_REPOSITORY" -f snap_tag="$TAG"
 
       - name: Upload artifact on dry-run
         if: ${{ github.event.inputs.dry_run == 'true' }}

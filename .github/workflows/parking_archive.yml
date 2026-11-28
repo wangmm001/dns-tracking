@@ -13,9 +13,6 @@ name: parking-archive
 # https://archive.org/account/s3.php — free archive.org account).
 
 on:
-  workflow_run:
-    workflows: [parking-daily]
-    types: [completed]
   workflow_dispatch:
     inputs:
       snap_tag:
@@ -45,9 +42,7 @@ concurrency:
 jobs:
   archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    # Only fire on workflow_run if parking_daily succeeded.
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v5
 

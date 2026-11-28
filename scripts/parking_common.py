@@ -35,7 +35,7 @@ def apex_of(domain: str) -> str:
 
 def parse_snap_tag(tag: str) -> tuple[str, str]:
     """('snap-2026-05-28-12') -> ('2026-05-28', '12'). Raises ValueError."""
-    m = SNAP_TAG_RE.match(tag or "")
+    m = SNAP_TAG_RE.fullmatch(tag or "")
     if not m:
         raise ValueError(f"not a snap tag: {tag!r}")
     return m.group(1), m.group(2)
@@ -88,14 +88,9 @@ def load_providers(config_path: str) -> list[Provider]:
 
 def gh_release_assets(tag: str, repo: str = REPO_DEFAULT) -> list[str]:
     """Return asset filenames for `tag`, or [] if release does not exist."""
-    proc = subprocess.run(
-        ["gh", "release", "view", tag, "-R", repo,
-         "--json", "assets", "--jq", ".assets[].name"],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        return []
-    return [n for n in proc.stdout.splitlines() if n]
+    from scripts.snapshot_assets import release_assets
+
+    return list(release_assets(repo, tag) or {})
 
 
 def gh_download_asset(tag: str, asset: str, dest_dir: str,
